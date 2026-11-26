@@ -2,8 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { create } from "zustand";
-import type { CalibrateStep, CameraOptics } from "./types";
+import type { CalibrateStep, CalibrationLocks, CameraOptics, ManualIntrinsics } from "./types";
 import { zipCalibratePairs } from "./types";
+import { diagonalFovFromOptics, opticsPersistKey } from "../../lib/cameraOptics";
+
+type PointSnapshot = {
+  camPoints: [number, number][];
+  mapPoints: [number, number, number][];
+};
+
+export const CALIBRATION_HISTORY_LIMIT = 50;
 
 export type CalibrateState = {
   active: boolean;
@@ -17,9 +25,20 @@ export type CalibrateState = {
   /** Floor / scene points (meters, Z-up). Paired with camPoints by index. */
   mapPoints: [number, number, number][];
   dirty: boolean;
+  pastPoints: PointSnapshot[];
+  futurePoints: PointSnapshot[];
+  pointEditStart: PointSnapshot | null;
+  savedPointsKey: string;
   optics: CameraOptics | null;
+  locks: CalibrationLocks;
+  manualIntrinsics: ManualIntrinsics;
+  manualDiagonalFov: number | null;
+  opticsRevision: number;
+  opticsDirty: boolean;
+  savedOpticsKey: string | null;
   /** Latest calibration JPEG object URL (for map coverage projection). */
   feedImageUrl: string | null;
+  feedImageSize: { width: number; height: number } | null;
   /** Last live-solved REST-style pose (for projection camera). */
   previewPose: {
     position: [number, number, number];
@@ -41,8 +60,12 @@ export type CalibrateState = {
   }) => void;
   exit: () => void;
   setStep: (step: CalibrateStep) => void;
-  setOptics: (optics: CameraOptics) => void;
+  setOptics: (optics: CameraOptics, changed?: boolean) => void;
+  editOptics: (optics: CameraOptics) => void;
+  setOpticsLock: (key: keyof CalibrationLocks, locked: boolean) => void;
+  setManualIntrinsics: (mode: ManualIntrinsics) => void;
   setFeedImageUrl: (url: string | null) => void;
+  setFeedImageSize: (size: { width: number; height: number } | null) => void;
   setPreviewPose: (
     pose: {
       position: [number, number, number];
@@ -65,6 +88,9 @@ export type CalibrateState = {
   removeCamPointAt: (index: number) => void;
   removeMapPointAt: (index: number) => void;
   undoPoint: () => void;
+  redoPoint: () => void;
+  beginPointEdit: () => void;
+  endPointEdit: () => void;
   resetPoints: () => void;
   /**
    * Replace both sides (e.g. AprilTag result or loaded stored transforms).
@@ -95,6 +121,27 @@ function afterPoints(
   };
 }
 
+function pointsKey(points: PointSnapshot): string {
+  return JSON.stringify([points.camPoints, points.mapPoints]);
+}
+
+function snapshot(points: PointSnapshot): PointSnapshot {
+  return {
+    camPoints: points.camPoints.map(([x, y]) => [x, y]),
+    mapPoints: points.mapPoints.map(([x, y, z]) => [x, y, z]),
+  };
+}
+
+function editPoints(state: CalibrateState, points: PointSnapshot) {
+  if (pointsKey(state) === pointsKey(points)) return state;
+  return {
+    ...afterPoints(points.camPoints, points.mapPoints, state.opticsDirty || pointsKey(points) !== state.savedPointsKey),
+    pastPoints: state.pointEditStart ? state.pastPoints :
+      [...state.pastPoints, snapshot(state)].slice(-CALIBRATION_HISTORY_LIMIT),
+    futurePoints: state.pointEditStart ? state.futurePoints : [],
+  };
+}
+
 const idle = {
   active: false,
   cameraId: null as string | null,
@@ -104,8 +151,19 @@ const idle = {
   camPoints: [] as [number, number][],
   mapPoints: [] as [number, number, number][],
   dirty: false,
+  pastPoints: [] as PointSnapshot[],
+  futurePoints: [] as PointSnapshot[],
+  pointEditStart: null as PointSnapshot | null,
+  savedPointsKey: JSON.stringify([[], []]),
   optics: null as CameraOptics | null,
+  locks: { focal: false, k1: true },
+  manualIntrinsics: "neither" as ManualIntrinsics,
+  manualDiagonalFov: null as number | null,
+  opticsRevision: 0,
+  opticsDirty: false,
+  savedOpticsKey: null as string | null,
   feedImageUrl: null as string | null,
+  feedImageSize: null as CalibrateState["feedImageSize"],
   previewPose: null as CalibrateState["previewPose"],
   priorPose: null as CalibrateState["priorPose"],
   updatingPose: false,
@@ -132,18 +190,41 @@ export const useCalibrateStore = create<CalibrateState>()((set) => ({
     }),
   exit: () => set({ ...idle }),
   setStep: (step) => set({ step }),
-  setOptics: (optics) => set({ optics }),
+  setOptics: (optics, changed = false) => set((s) => {
+    const savedOpticsKey = !s.opticsDirty && !changed ? opticsPersistKey(optics) : s.savedOpticsKey;
+    const opticsDirty = opticsPersistKey(optics) !== savedOpticsKey;
+    return { optics, savedOpticsKey, opticsDirty,
+      manualDiagonalFov: s.manualIntrinsics === "dfov" ? s.manualDiagonalFov ?? diagonalFovFromOptics(optics) : null,
+      dirty: opticsDirty || pointsKey(s) !== s.savedPointsKey };
+  }),
+  editOptics: (optics) => set((s) => {
+    const opticsDirty = opticsPersistKey(optics) !== s.savedOpticsKey;
+    return { optics, opticsDirty, opticsRevision: s.opticsRevision + 1,
+      manualDiagonalFov: s.manualIntrinsics === "dfov" ? diagonalFovFromOptics(optics) : null,
+      dirty: opticsDirty || pointsKey(s) !== s.savedPointsKey };
+  }),
+  setOpticsLock: (key, locked) => set((s) => ({
+    locks: { ...s.locks, [key]: locked },
+    ...(key === "focal" ? { manualIntrinsics: locked ? "focal" as const : "neither" as const,
+      manualDiagonalFov: null } : {}),
+  })),
+  setManualIntrinsics: (manualIntrinsics) => set((s) => ({
+    manualIntrinsics,
+    manualDiagonalFov: manualIntrinsics === "dfov" && s.optics ? diagonalFovFromOptics(s.optics) : null,
+    locks: { ...s.locks, focal: manualIntrinsics !== "neither" },
+  })),
   setFeedImageUrl: (feedImageUrl) => set({ feedImageUrl }),
+  setFeedImageSize: (feedImageSize) => set({ feedImageSize }),
   setPreviewPose: (previewPose) => set({ previewPose }),
   setPriorPose: (priorPose) => set({ priorPose }),
   setUpdatingPose: (updatingPose) => set({ updatingPose }),
   addCamPoint: (pt) =>
     set((s) =>
-      afterPoints([...s.camPoints, pt], s.mapPoints, true),
+      editPoints(s, { camPoints: [...s.camPoints, pt], mapPoints: s.mapPoints }),
     ),
   addMapPoint: (pt) =>
     set((s) =>
-      afterPoints(s.camPoints, [...s.mapPoints, pt], true),
+      editPoints(s, { camPoints: s.camPoints, mapPoints: [...s.mapPoints, pt] }),
     ),
   moveCamPoint: (index, pt) =>
     set((s) => {
@@ -152,7 +233,7 @@ export const useCalibrateStore = create<CalibrateState>()((set) => ({
       }
       const camPoints = s.camPoints.slice();
       camPoints[index] = pt;
-      return afterPoints(camPoints, s.mapPoints, true);
+      return editPoints(s, { camPoints, mapPoints: s.mapPoints });
     }),
   moveMapPoint: (index, pt) =>
     set((s) => {
@@ -161,58 +242,67 @@ export const useCalibrateStore = create<CalibrateState>()((set) => ({
       }
       const mapPoints = s.mapPoints.slice();
       mapPoints[index] = pt;
-      return afterPoints(s.camPoints, mapPoints, true);
+      return editPoints(s, { camPoints: s.camPoints, mapPoints });
     }),
   removeCamPointAt: (index) =>
     set((s) => {
       if (index < 0 || index >= s.camPoints.length) {
         return s;
       }
-      return afterPoints(
-        s.camPoints.filter((_, i) => i !== index),
-        s.mapPoints,
-        true,
-      );
+      return editPoints(s, {
+        camPoints: s.camPoints.filter((_, i) => i !== index),
+        mapPoints: s.mapPoints,
+      });
     }),
   removeMapPointAt: (index) =>
     set((s) => {
       if (index < 0 || index >= s.mapPoints.length) {
         return s;
       }
-      return afterPoints(
-        s.camPoints,
-        s.mapPoints.filter((_, i) => i !== index),
-        true,
-      );
+      return editPoints(s, {
+        camPoints: s.camPoints,
+        mapPoints: s.mapPoints.filter((_, i) => i !== index),
+      });
     }),
   undoPoint: () =>
     set((s) => {
-      if (s.camPoints.length === 0 && s.mapPoints.length === 0) {
-        return s;
-      }
-      if (s.camPoints.length > s.mapPoints.length) {
-        return afterPoints(s.camPoints.slice(0, -1), s.mapPoints, true);
-      }
-      if (s.mapPoints.length > s.camPoints.length) {
-        return afterPoints(s.camPoints, s.mapPoints.slice(0, -1), true);
-      }
-      // Equal counts: drop the last index from both sides.
-      return afterPoints(
-        s.camPoints.slice(0, -1),
-        s.mapPoints.slice(0, -1),
-        s.camPoints.length > 1 || s.dirty,
-      );
+      const previous = s.pastPoints[s.pastPoints.length - 1];
+      if (!previous || s.pointEditStart) return s;
+      return {
+        ...afterPoints(previous.camPoints, previous.mapPoints, s.opticsDirty || pointsKey(previous) !== s.savedPointsKey),
+        pastPoints: s.pastPoints.slice(0, -1),
+        futurePoints: [...s.futurePoints, snapshot(s)].slice(-CALIBRATION_HISTORY_LIMIT),
+      };
     }),
+  redoPoint: () => set((s) => {
+    const next = s.futurePoints[s.futurePoints.length - 1];
+    if (!next || s.pointEditStart) return s;
+    return {
+      ...afterPoints(next.camPoints, next.mapPoints, s.opticsDirty || pointsKey(next) !== s.savedPointsKey),
+      pastPoints: [...s.pastPoints, snapshot(s)].slice(-CALIBRATION_HISTORY_LIMIT),
+      futurePoints: s.futurePoints.slice(0, -1),
+    };
+  }),
+  beginPointEdit: () => set((s) => s.pointEditStart ? s : { pointEditStart: snapshot(s) }),
+  endPointEdit: () => set((s) => {
+    if (!s.pointEditStart) return s;
+    const changed = pointsKey(s.pointEditStart) !== pointsKey(s);
+    return {
+      pointEditStart: null,
+      pastPoints: changed ? [...s.pastPoints, s.pointEditStart].slice(-CALIBRATION_HISTORY_LIMIT) : s.pastPoints,
+      futurePoints: changed ? [] : s.futurePoints,
+    };
+  }),
   resetPoints: () =>
-    set({
-      camPoints: [],
-      mapPoints: [],
-      dirty: true,
-      step: "pick",
-    }),
+    set((s) => editPoints(s, { camPoints: [], mapPoints: [] })),
   replacePoints: (camPoints, mapPoints, dirty = true) =>
-    set(afterPoints(camPoints, mapPoints, dirty)),
-  markClean: () => set({ dirty: false }),
+    set((s) => dirty ? editPoints(s, { camPoints, mapPoints }) : {
+      ...afterPoints(camPoints, mapPoints, s.opticsDirty),
+      savedPointsKey: pointsKey({ camPoints, mapPoints }),
+      pastPoints: [], futurePoints: [], pointEditStart: null,
+    }),
+  markClean: () => set((s) => ({ dirty: false, opticsDirty: false,
+    savedOpticsKey: s.optics ? opticsPersistKey(s.optics) : null, savedPointsKey: pointsKey(s) })),
 }));
 
 export function getCalibrateState(): CalibrateState {

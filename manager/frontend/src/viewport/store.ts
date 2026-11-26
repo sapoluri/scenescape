@@ -9,6 +9,8 @@ import {
 } from "./geometrySync";
 import { getPersistState } from "./persistStore";
 import type { ToolId, ViewportEntity, ViewPreset } from "./types";
+import { readSmoothTracksPreference, writeSmoothTracksPreference } from "./trackSmoothing";
+import { workspaceEditingAllowed } from "../lib/editMode";
 
 export interface ViewportUiState {
   selectedId: string | null;
@@ -18,6 +20,8 @@ export interface ViewportUiState {
   showLabels: boolean;
   showTrails: boolean;
   showFrustums: boolean;
+  showTelemetry: boolean;
+  smoothTracks: boolean;
   activeTool: ToolId;
   /**
    * Camera entity ids whose live JPEGs are projected onto the scene map
@@ -114,6 +118,7 @@ function isPoseOnlyPatch(
 
 interface ViewportStore extends ViewportUiState {
   entities: Record<string, ViewportEntity>;
+  typeVisibility: Partial<Record<ViewportEntity["type"], boolean>>;
   /**
    * Bumped on structural (non-mark) entity changes so the three.js layer
    * can reconcile without re-hashing on every live-mark update.
@@ -136,6 +141,7 @@ interface ViewportStore extends ViewportUiState {
   ) => void;
   /** Partial update of one entity. */
   updateEntity: (id: string, patch: Partial<ViewportEntity>) => void;
+  setTypeVisible: (type: ViewportEntity["type"], visible: boolean) => void;
   removeEntity: (id: string) => void;
   /** Batch remove by id. `fromMarks` skips structVersion (live track churn). */
   removeEntities: (
@@ -169,7 +175,7 @@ interface ViewportStore extends ViewportUiState {
   /** Set the Project-all overlay override (does not change per-camera values). */
   setProjectAllOpacity: (opacity: number) => void;
   toggleOverlay: (
-    key: "showGrid" | "showLabels" | "showTrails" | "showFrustums",
+    key: "showGrid" | "showLabels" | "showTrails" | "showFrustums" | "showTelemetry" | "smoothTracks",
   ) => void;
   /**
    * Snapshot the current structural state onto the undo stack. Call BEFORE
@@ -188,6 +194,8 @@ const initialUi: ViewportUiState = {
   showLabels: true,
   showTrails: true,
   showFrustums: true,
+  showTelemetry: false,
+  smoothTracks: readSmoothTracksPreference(),
   activeTool: "live",
   projectCameraIds: [],
   projectOpacityById: {},
@@ -217,6 +225,7 @@ function structuralSnapshot(
 export const useViewportStore = create<ViewportStore>()((set, get) => ({
   ...initialUi,
   entities: {},
+  typeVisibility: {},
   structVersion: 0,
   poseVersion: 0,
   editFocus: 0,
@@ -252,7 +261,9 @@ export const useViewportStore = create<ViewportStore>()((set, get) => ({
         }
       }
       for (const e of entities) {
-        next[e.id] = e;
+        next[e.id] = opts?.fromMarks
+          ? { ...e, visible: next[e.id]?.visible ?? s.typeVisibility[e.type] ?? e.visible }
+          : e;
       }
       return {
         entities: next,
@@ -279,6 +290,17 @@ export const useViewportStore = create<ViewportStore>()((set, get) => ({
       };
     }),
   removeEntity: (id) => get().removeEntities([id]),
+  setTypeVisible: (type, visible) =>
+    set((state) => ({
+      typeVisibility: { ...state.typeVisibility, [type]: visible },
+      entities: Object.fromEntries(
+        Object.entries(state.entities).map(([id, entity]) => [
+          id,
+          entity.type === type ? { ...entity, visible } : entity,
+        ]),
+      ),
+      structVersion: state.structVersion + 1,
+    })),
   removeEntities: (ids, opts) =>
     set((s) => {
       if (ids.length === 0) {
@@ -339,6 +361,7 @@ export const useViewportStore = create<ViewportStore>()((set, get) => ({
     getPersistState().clearBaselines();
     return set((s) => ({
       entities: {},
+      typeVisibility: {},
       selectedId: null,
       projectCameraIds: [],
       structVersion: s.structVersion + 1,
@@ -355,7 +378,10 @@ export const useViewportStore = create<ViewportStore>()((set, get) => ({
       }
       return { selectedId: id, activeTool: "live" };
     }),
-  setTool: (activeTool) => set({ activeTool }),
+  setTool: (activeTool) => {
+    if (!workspaceEditingAllowed() && activeTool !== "live" && activeTool !== "measure") return;
+    set({ activeTool });
+  },
   beginEditing: (id) =>
     set((s) => ({
       selectedId: id,
@@ -430,13 +456,18 @@ export const useViewportStore = create<ViewportStore>()((set, get) => ({
   setProjectAllOpacity: (opacity) =>
     set({ projectAllOpacity: clampOpacity(opacity) }),
   toggleOverlay: (key) =>
-    set((s) => ({ [key]: !s[key] }) as Partial<ViewportStore>),
+    set((s) => {
+      const enabled = !s[key];
+      if (key === "smoothTracks") writeSmoothTracksPreference(enabled);
+      return { [key]: enabled } as Partial<ViewportStore>;
+    }),
   commitHistory: () =>
     set((s) => ({
       past: [...s.past, structuralSnapshot(s.entities)].slice(-HISTORY_LIMIT),
       future: [],
     })),
   undo: () => {
+    if (!workspaceEditingAllowed()) return;
     const s = get();
     const prev = s.past[s.past.length - 1];
     if (!prev) {
@@ -462,6 +493,7 @@ export const useViewportStore = create<ViewportStore>()((set, get) => ({
     });
   },
   redo: () => {
+    if (!workspaceEditingAllowed()) return;
     const s = get();
     const nextSnap = s.future[s.future.length - 1];
     if (!nextSnap) {

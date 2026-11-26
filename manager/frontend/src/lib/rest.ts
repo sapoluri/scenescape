@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-import { tokenAuthHeaders } from "./session";
+import { handleExpiredSession, tokenAuthHeaders } from "./session";
+import { assertWorkspaceWriteAllowed } from "./editMode";
 
 export type RestError = {
   status: number;
@@ -59,6 +60,7 @@ export async function restJson<T>(
   token: string,
   body?: unknown,
 ): Promise<T> {
+  assertWorkspaceWriteAllowed(method);
   const resp = await fetch(`${API_BASE}${path}`, {
     method,
     credentials: "same-origin",
@@ -70,6 +72,7 @@ export async function restJson<T>(
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (!resp.ok) {
+    handleExpiredSession(resp, token);
     throw await parseError(resp);
   }
   if (resp.status === 204) {
@@ -84,6 +87,7 @@ export async function restForm<T>(
   token: string,
   form: FormData,
 ): Promise<T> {
+  assertWorkspaceWriteAllowed(method);
   const resp = await fetch(`${API_BASE}${path}`, {
     method,
     credentials: "same-origin",
@@ -94,6 +98,7 @@ export async function restForm<T>(
     body: form,
   });
   if (!resp.ok) {
+    handleExpiredSession(resp, token);
     throw await parseError(resp);
   }
   if (resp.status === 204) {

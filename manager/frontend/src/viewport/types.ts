@@ -68,6 +68,8 @@ export interface CameraEntity extends ViewportEntityBase {
   /** True when REST calibration translation is known (projection eligible). */
   posed: boolean;
   fov: number;
+  /** Calibrated image aspect, derived from centered cx/cy when available. */
+  aspect?: number;
   color: string;
 }
 
@@ -107,10 +109,12 @@ export interface MarkEntity extends ViewportEntityBase {
   /** Heading radians about the Z axis, derived from velocity. NaN if unknown. */
   heading: number;
   speed: number;
+  regionDwells?: { regionId: string; seconds: number }[];
 }
 
 export interface ChildSceneEntity extends ViewportEntityBase {
   type: "child";
+  geometry?: import("../placement/sceneGeometry").SceneGeometrySpec | null;
   /** Parent-scene pose translation [x, y, z] meters, Z-up. */
   position: [number, number, number];
   /** Euler degrees XYZ (Z-up), matching SceneEulerPose / REST transform. */

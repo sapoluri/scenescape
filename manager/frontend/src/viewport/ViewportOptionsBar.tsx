@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect } from "react";
 import { useViewportStore } from "./store";
+import { useWorkspaceEditing } from "../lib/editMode";
 
 export type SceneChromeActions = {
   sceneName: string;
@@ -19,7 +20,10 @@ type Props = {
   calibrating?: boolean;
   mode?: "live" | "replay";
   onModeChange?: (mode: "live" | "replay") => void;
+  onExportScene?: () => void;
   sceneChrome?: SceneChromeActions | null;
+  isSuperuser?: boolean;
+  onEditChange?: (enabled: boolean) => void;
 };
 
 function OverlayCheck({
@@ -47,7 +51,7 @@ function OverlayCheck({
  * second id — camera FPS + scene rate only update while it is checked.
  */
 function useShowTelemetry(): [boolean, () => void] {
-  const [on, setOn] = useState(false);
+  const on = useViewportStore((state) => state.showTelemetry);
 
   useEffect(() => {
     const el = document.getElementById(
@@ -56,9 +60,10 @@ function useShowTelemetry(): [boolean, () => void] {
     if (!el) {
       return;
     }
-    const sync = () => setOn(el.checked);
+    const sync = () => useViewportStore.setState({ showTelemetry: el.checked });
     sync();
     el.addEventListener("change", sync);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
     return () => el.removeEventListener("change", sync);
   }, []);
 
@@ -86,8 +91,12 @@ export function ViewportOptionsBar({
   calibrating = false,
   mode = "live",
   onModeChange,
+  onExportScene,
   sceneChrome = null,
+  isSuperuser = false,
+  onEditChange,
 }: Props) {
+  const canEdit = useWorkspaceEditing();
   const ortho = useViewportStore((s) => s.ortho);
   const showGrid = useViewportStore((s) => s.showGrid);
   const showLabels = useViewportStore((s) => s.showLabels);
@@ -95,6 +104,7 @@ export function ViewportOptionsBar({
   const setOrtho = useViewportStore((s) => s.setOrtho);
   const toggleOverlay = useViewportStore((s) => s.toggleOverlay);
   const [showTelemetry, toggleTelemetry] = useShowTelemetry();
+  const smoothTracks = useViewportStore((state) => state.smoothTracks);
   const showScene = !emptyScene && sceneChrome;
 
   return (
@@ -114,16 +124,18 @@ export function ViewportOptionsBar({
             <h2 className="ss-viewport-scene-name" id="scene_name">
               {sceneChrome.sceneName}
             </h2>
-            <a
+            <button
+              type="button"
               className="ss-viewport-bar-btn"
               id="export-scene"
-              href="#"
               title={`Export ${sceneChrome.sceneName}`}
+              aria-label={`Export ${sceneChrome.sceneName}`}
+              onClick={onExportScene}
             >
               <i className="bi bi-box-arrow-up" aria-hidden="true" />
               <span className="sr-only">Export</span>
-            </a>
-            {sceneChrome.isSuperuser ? (
+            </button>
+            {sceneChrome.isSuperuser && canEdit ? (
               <a
                 className="ss-viewport-bar-btn"
                 id="scene-edit"
@@ -134,7 +146,7 @@ export function ViewportOptionsBar({
                 <i className="bi bi-pencil" aria-hidden="true" />
               </a>
             ) : null}
-            {sceneChrome.isSuperuser && sceneChrome.canDelete ? (
+            {sceneChrome.isSuperuser && canEdit && sceneChrome.canDelete ? (
               <button
                 type="button"
                 className="ss-viewport-bar-btn ss-viewport-bar-btn--danger"
@@ -191,6 +203,9 @@ export function ViewportOptionsBar({
           Ortho
         </button>
       </div>
+      {isSuperuser ? (
+        <OverlayCheck checked={canEdit} onChange={() => onEditChange?.(!canEdit)} label="Edit" title="Enable scene editing" />
+      ) : null}
       <span className="ss-viewport-bar-sep" aria-hidden="true" />
       <div
         className="ss-viewport-overlays"
@@ -221,13 +236,19 @@ export function ViewportOptionsBar({
               label="Telemetry"
               title="Show scene controller rate and camera preview FPS"
             />
+            <OverlayCheck
+              checked={smoothTracks}
+              onChange={() => toggleOverlay("smoothTracks")}
+              label="Smooth"
+              title="Smooth tracks in viewer only"
+            />
           </>
         ) : null}
       </div>
       {showScene ? (
         <>
           <div className="ss-viewport-bar-spacer" aria-hidden="true" />
-          <div className="scene-rate ss-scene-rate telemetry-hide">
+          <div className="scene-rate ss-scene-rate telemetry-hide" hidden={!showTelemetry}>
             Rate: &nbsp;
             <span id="scene-rate">{sceneChrome.sceneRate ?? "--"}</span>
             &nbsp; Hz

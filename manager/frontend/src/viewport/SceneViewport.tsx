@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Stats from "three/addons/libs/stats.module.js";
 import { useAppToast } from "../components/ToastProvider";
+import { useWorkspaceEditing, workspaceEditingAllowed } from "../lib/editMode";
 import { saveAllDirtyEntities } from "../lib/entityPersist";
 import type {
   SceneCameraBootstrap,
@@ -15,13 +16,14 @@ import { CalibrateWizard } from "./calibrate/CalibrateWizard";
 import { useCalibrateStore } from "./calibrate/calibrateStore";
 import { useCalibrateSession } from "./calibrate/useCalibrateSession";
 import { useViewportEntities } from "./entities";
+import { SceneExportDialog } from "../scene/SceneExportDialog";
 import { useViewportMarks } from "./marks";
 import { countDirtyPersistable, usePersistStore } from "./persistStore";
 import { attachMarkRenderer } from "./renderMarks";
 import { useLiveCameraProjection } from "./useLiveCameraProjection";
 import { useSceneMap } from "./useSceneMap";
 import { getViewportState, useViewportStore } from "./store";
-import { TOOLS, entityCanScale } from "./tools";
+import { isToolEnabledInScene, TOOLS, entityCanScale } from "./tools";
 import type { ToolId } from "./types";
 import { useViewportTools } from "./useViewportTools";
 import { ViewportMenuBar, ViewportPoweredBy } from "./ViewportMenuBar";
@@ -32,6 +34,8 @@ import {
 import { VisualizeBar } from "./visualize/VisualizeBar";
 import { VisualizeFeedPane } from "./visualize/VisualizeFeedPane";
 import { useVisualizeStore } from "./visualize/visualizeStore";
+import { ViewportToolbar } from "./ViewportToolbar";
+import { CameraFeedSplit } from "./CameraFeedSplit";
 import "./viewport.css";
 import "./calibrate/CalibrateWizard.css";
 import {
@@ -62,6 +66,7 @@ interface SceneViewportProps {
   mapScale?: number | null;
   assetMarkColors?: Record<string, string>;
   cameras?: SceneCameraBootstrap[];
+  cameraRates?: Record<string, string>;
   sensors?: SceneSensorBootstrap[];
   children?: SceneChildBootstrap[];
   authToken: string;
@@ -113,6 +118,7 @@ function ToolHeader({
   sensors: SceneSensorBootstrap[];
 }) {
   const toast = useAppToast();
+  const canEdit = useWorkspaceEditing();
   const activeTool = useViewportStore((s) => s.activeTool);
   const setTool = useViewportStore((s) => s.setTool);
   const canUndo = useViewportStore((s) => s.past.length > 0);
@@ -151,6 +157,7 @@ function ToolHeader({
   const dirty = dirtyCount > 0;
 
   const onSaveAll = async () => {
+    if (!workspaceEditingAllowed()) return;
     if (saving || !dirty || !authToken || !sceneId) {
       return;
     }
@@ -180,6 +187,10 @@ function ToolHeader({
       }
       setRoiDirty(false);
       setTripDirty(false);
+      if (!result.errors.length) {
+        window.dispatchEvent(new CustomEvent("ss-roi-dirty", { detail: false }));
+        window.dispatchEvent(new CustomEvent("ss-trip-dirty", { detail: false }));
+      }
     } finally {
       setSaving(false);
     }
@@ -198,6 +209,7 @@ function ToolHeader({
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
         ev.preventDefault();
+        if (!workspaceEditingAllowed()) return;
         void onSaveAll();
       }
     };
@@ -207,6 +219,9 @@ function ToolHeader({
   }, [dirty, saving, authToken, sceneId, cameras, sensors, geometryDirty]);
 
   const pickTool = (id: ToolId) => {
+    if (!isToolEnabledInScene(id, Boolean(sceneId))) {
+      return;
+    }
     if (id === "scale" && !scaleEnabled) {
       return;
     }
@@ -214,17 +229,14 @@ function ToolHeader({
   };
 
   return (
-    <div
-      className="ss-viewport-tools is-vertical"
-      role="toolbar"
-      aria-label="Edit tools"
-      aria-orientation="vertical"
-    >
+    <ViewportToolbar label={canEdit ? "Edit tools" : "View tools"}>
       <div className="ss-tools-group" role="group" aria-label="Tools">
-        {TOOLS.map((t) => {
-          const disabled = t.id === "scale" && !scaleEnabled;
+        {TOOLS.filter(tool => canEdit || tool.id === "live" || tool.id === "measure").map((t) => {
+          const disabled =
+            !isToolEnabledInScene(t.id, Boolean(sceneId)) ||
+            (t.id === "scale" && !scaleEnabled);
           const tip = disabled
-            ? "Scale applies to regions and tripwires"
+            ? !sceneId ? "Create or open a scene first" : "Scale applies to regions and tripwires"
             : `${t.label} (${t.shortcut})`;
           return (
             <button
@@ -235,6 +247,7 @@ function ToolHeader({
               aria-disabled={disabled}
               aria-label={t.label}
               data-tip={tip}
+              title={tip}
               aria-pressed={activeTool === t.id}
             >
               <i className={`bi ${t.icon}`} aria-hidden="true" />
@@ -242,14 +255,16 @@ function ToolHeader({
           );
         })}
       </div>
+      {canEdit ? <>
       <span className="ss-viewport-bar-sep" aria-hidden="true" />
       <div className="ss-tools-group" role="group" aria-label="History">
         <button
           type="button"
           className="ss-tool-btn"
-          disabled={!canUndo}
+              disabled={!sceneId || !canUndo}
           onClick={undo}
           data-tip="Undo (Ctrl+Z)"
+          title="Undo (Ctrl+Z)"
           aria-label="Undo"
         >
           <i className="bi bi-arrow-counterclockwise" aria-hidden="true" />
@@ -257,21 +272,23 @@ function ToolHeader({
         <button
           type="button"
           className="ss-tool-btn"
-          disabled={!canRedo}
+              disabled={!sceneId || !canRedo}
           onClick={redo}
           data-tip="Redo (Ctrl+Shift+Z)"
+          title="Redo (Ctrl+Shift+Z)"
           aria-label="Redo"
         >
           <i className="bi bi-arrow-clockwise" aria-hidden="true" />
         </button>
-      </div>
-      <span className="ss-viewport-bar-sep" aria-hidden="true" />
-      <button
+          </div>
+          <span className="ss-viewport-bar-sep" aria-hidden="true" />
+          <button
         type="button"
         className={`ss-tool-btn ss-tool-save${dirty ? " is-dirty" : ""}`}
-        aria-disabled={!dirty || saving || !authToken}
+            aria-disabled={!sceneId || !dirty || saving || !authToken}
         onClick={() => void onSaveAll()}
         aria-label={saving ? "Saving" : "Save all"}
+        title={saving ? "Saving" : dirty ? "Save all changes" : "Save all"}
         data-tip={
           saving
             ? "Saving?"
@@ -285,7 +302,8 @@ function ToolHeader({
           aria-hidden="true"
         />
       </button>
-    </div>
+      </> : null}
+    </ViewportToolbar>
   );
 }
 
@@ -298,6 +316,7 @@ export function SceneViewport({
   cameras = [],
   sensors = [],
   children = [],
+  cameraRates = {},
   authToken,
   onOpenLibrary,
   onOpenScene,
@@ -315,7 +334,9 @@ export function SceneViewport({
   const statsHostRef = useRef<HTMLDivElement>(null);
   const [world, setWorld] = useState<ViewportWorld | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const theme = useTheme();
+  const showTelemetry = useViewportStore((state) => state.showTelemetry);
   const emptyScene = !sceneId;
 
   useViewportMarks({ assetMarkColors });
@@ -348,19 +369,20 @@ export function SceneViewport({
 
   // three.js Stats (FPS) ? bottom-left, same placement as the legacy 3D UI.
   useEffect(() => {
-    if (!world || !statsHostRef.current) {
+    const statsHost = statsHostRef.current;
+    if (!world || !statsHost || !showTelemetry) {
       return;
     }
     const stats = new Stats();
     stats.showPanel(0);
-    statsHostRef.current.replaceChildren(stats.dom);
+    statsHost.replaceChildren(stats.dom);
     const onFrame = () => stats.update();
     world.onFrame.add(onFrame);
     return () => {
       world.onFrame.delete(onFrame);
-      statsHostRef.current?.replaceChildren();
+      statsHost.replaceChildren();
     };
-  }, [world]);
+  }, [world, showTelemetry]);
 
   useEffect(() => {
     world?.setTheme(theme);
@@ -387,6 +409,26 @@ export function SceneViewport({
   const visualizing = useVisualizeStore((s) => s.active) && !emptyScene;
   const splitActive = calibrating || visualizing;
 
+  useEffect(() => {
+    if (!world) {
+      return;
+    }
+    world.markRoot.visible = !calibrating;
+    const helpers = world.scene.children.filter(
+      (object) => object.type === "GridHelper" || object.type === "AxesHelper",
+    );
+    for (const helper of helpers) {
+      helper.visible = !calibrating &&
+        (helper.type !== "GridHelper" || getViewportState().showGrid);
+    }
+    return () => {
+      world.markRoot.visible = true;
+      for (const helper of helpers) {
+        helper.visible = helper.type !== "GridHelper" || getViewportState().showGrid;
+      }
+    };
+  }, [world, calibrating]);
+
   // View state -> world (presets, projection, grid).
   useEffect(() => {
     if (!world) {
@@ -397,7 +439,7 @@ export function SceneViewport({
         world.setActiveCamera(s.ortho);
       }
       if (s.showGrid !== prev.showGrid) {
-        world.setGridVisible(s.showGrid);
+        world.setGridVisible(s.showGrid && !useCalibrateStore.getState().active);
       }
     });
   }, [world]);
@@ -435,6 +477,15 @@ export function SceneViewport({
         .join(" ")}
       data-scene-id={sceneId || ""}
     >
+      {sceneId ? (
+        <SceneExportDialog
+          open={exportOpen}
+          sceneId={sceneId}
+          sceneName={sceneChrome?.sceneName || sceneName || "Scene"}
+          authToken={authToken}
+          onClose={() => setExportOpen(false)}
+        />
+      ) : null}
       {showTopChrome ? (
         <>
           <ViewportMenuBar
@@ -449,6 +500,7 @@ export function SceneViewport({
             calibrating={splitActive}
             mode={mode}
             onModeChange={onModeChange}
+            onExportScene={() => setExportOpen(true)}
             sceneChrome={emptyScene ? null : sceneChrome}
           />
         </>
@@ -464,7 +516,7 @@ export function SceneViewport({
         <VisualizeBar cameras={cameras} isSuperuser={isSuperuser} />
       ) : null}
       <div className="ss-viewport-stage">
-        {!emptyScene && !splitActive ? (
+        {!splitActive ? (
           <ToolHeader
             sceneId={sceneId || ""}
             authToken={authToken}
@@ -472,7 +524,10 @@ export function SceneViewport({
             sensors={sensors}
           />
         ) : null}
-        <div className={splitActive ? "ss-viewport-split" : "ss-viewport-main"}>
+        <CameraFeedSplit
+          active={splitActive}
+          feed={calibrating ? <CalibrateFeedPane /> : <VisualizeFeedPane cameraRates={cameraRates} />}
+        >
           <div
             className={
               splitActive ? "ss-viewport-split-3d" : "ss-viewport-main-3d"
@@ -493,13 +548,12 @@ export function SceneViewport({
             <div
               className="ss-viewport-stats"
               ref={statsHostRef}
+              hidden={!showTelemetry}
               aria-hidden="true"
             />
             <ViewportPoweredBy />
           </div>
-          {calibrating ? <CalibrateFeedPane /> : null}
-          {visualizing && !calibrating ? <VisualizeFeedPane /> : null}
-        </div>
+        </CameraFeedSplit>
       </div>
     </div>
   );
